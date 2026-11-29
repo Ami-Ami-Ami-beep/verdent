@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Facecam Avatar</title>
+<style>
+  :root {
+    --bg: #15161a; --panel: #1f2127; --text: #e9e9ee; --muted: #9a9cab;
+    --accent: #8b5cf6; --border: #2e3039;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #app { display: flex; height: 100%; }
+  #stage { flex: 1; display: flex; align-items: center; justify-content: center; min-width: 0; padding: 12px; }
+  canvas#out { max-width: 100%; max-height: 100%; aspect-ratio: 16/9; border-radius: 10px; background: #000; }
+  aside { width: 300px; flex-shrink: 0; background: var(--panel); border-left: 1px solid var(--border);
+    padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 18px; margin: 0; }
+  label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
+  label.row { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 14px; }
+  select, button, input[type=color] { font: inherit; color: var(--text); background: #2a2c34;
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+  input[type=color] { padding: 2px; height: 36px; width: 100%; }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  #status { font-size: 12px; color: var(--muted); min-height: 1.4em; }
+  #preview { width: 100%; border-radius: 8px; transform: scaleX(-1); background: #000; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .hint code { background: #2a2c34; padding: 1px 4px; border-radius: 4px; }
+  /* OBS-Modus: nur die Figur, ohne Bedienfeld */
+  body.obs aside { display: none; }
+  body.obs #stage { padding: 0; }
+  body.obs canvas#out { border-radius: 0; width: 100vw; height: 100vh; max-width: none; max-height: none; }
+  @media (max-width: 760px) {
+    #app { flex-direction: column; }
+    aside { width: 100%; border-left: 0; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage"><canvas id="out" width="1280" height="720"></canvas></div>
+  <aside>
+    <h1>🎭 Facecam Avatar</h1>
+    <button id="start" class="primary">Kamera starten</button>
+    <div id="status">Bereit.</div>
+
+    <label>Kamera
+      <select id="camera"><option value="">Standard</option></select>
+    </label>
+
+    <label>Figur
+      <select id="character">
+        <option value="blob">Kritzel-Kopf</option>
+        <option value="smiley">Smiley</option>
+        <option value="cat">Katze</option>
+        <option value="ghost">Geist</option>
+        <option value="robot">Roboter</option>
+      </select>
+    </label>
+
+    <div class="grid2">
+      <label>Farbe Figur <input type="color" id="color" value="#3a3a3a"></label>
+      <label>Hintergrund <input type="color" id="bgcolor" value="#00ff00"></label>
+    </div>
+
+    <label>Hintergrund-Modus
+      <select id="bgmode">
+        <option value="color">Farbe (Greenscreen)</option>
+        <option value="transparent">Transparent (OBS Browser-Quelle)</option>
+        <option value="camera">Echtes Kamerabild (Raum sichtbar)</option>
+      </select>
+    </label>
+
+    <label>Größe
+      <input type="range" id="size" min="0.5" max="2" step="0.05" value="1">
+    </label>
+    <label>Glättung (gegen Zittern)
+      <input type="range" id="smooth" min="0" max="0.9" step="0.05" value="0.5">
+    </label>
+
+    <label class="row"><input type="checkbox" id="mirror" checked> Spiegeln</label>
+    <label class="row"><input type="checkbox" id="showpreview"> Kamera-Vorschau zeigen</label>
+    <video id="preview" playsinline muted hidden></video>
+
+    <button id="obsbtn">OBS-Modus (nur Figur, Esc = zurück)</button>
+
+    <p class="hint">
+      <b>Für OBS:</b> „Fensteraufnahme“ auf diesen Browser + Filter „Chroma Key“ (Grün).
+      Oder als <b>Browser-Quelle</b> mit <code>?obs&amp;bg=transparent</code> hinten an der Adresse –
+      dann ist der Hintergrund direkt durchsichtig.
+      <br><br>Nichts wird hochgeladen – die Gesichtserkennung läuft komplett auf deinem PC.
+    </p>
+  </aside>
+</div>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("out");
+const ctx = canvas.getContext("2d");
+const video = $("preview");
+const W = canvas.width, H = canvas.height;
+
+// ---------- Einstellungen (werden im Browser gemerkt) ----------
+const settingIds = ["character", "color", "bgcolor", "bgmode", "size", "smooth", "mirror", "showpreview", "camera"];
+function loadSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("facecam-settings") || "{}"); } catch {}
+  const params = new URLSearchParams(location.search);
+  for (const id of settingIds) {
+    const el = $(id);
+    let v = saved[id];
+    if (id === "bgmode" && params.get("bg")) v = params.get("bg");
+    if (id === "character" && params.get("figur")) v = params.get("figur");
+    if (v === undefined) continue;
+    if (el.type === "checkbox") el.checked = v; else el.value = v;
+  }
+  if (params.has("obs")) document.body.classList.add("obs");
+}
+function saveSettings() {
+  const s = {};
+  for (const id of settingIds) { const el = $(id); s[id] = el.type === "checkbox" ? el.checked : el.value; }
+  try { localStorage.setItem("facecam-settings", JSON.stringify(s)); } catch {}
+}
+loadSettings();
+for (const id of settingIds) $(id).addEventListener("input", saveSettings);
+$("showpreview").addEventListener("change", () => { video.hidden = !$("showpreview").checked; });
+video.hidden = !$("showpreview").checked;
+// Passende Standardfarbe beim Figurwechsel
+const defaultColors = { blob: "#3a3a3a", smiley: "#ffd23f", cat: "#f4a259", ghost: "#f4f4f8", robot: "#9aa7b8" };
+$("character").addEventListener("change", () => { $("color").value = defaultColors[$("character").value]; saveSettings(); });
+$("obsbtn").onclick =() => document.body.classList.add("obs");
+addEventListener("keydown", (e) => { if (e.key === "Escape") document.body.classList.remove("obs"); });
+
+// ---------- Zustand der Figur ----------
+// Rohwerte vom Tracking -> geglättete Werte, mit denen gezeichnet wird.
+const neutral = { x: 0.5, y: 0.45, scale: 1, roll: 0, yaw: 0, pitch: 0,
+  blinkL: 0, blinkR: 0, mouth: 0, smile: 0, brow: 0, lookX: 0, lookY: 0 };
+const target = { ...neutral };
+const pose = { ...neutral };
+let faceVisible = false;
+let lastFaceTime = 0;
+
+// ---------- Kamera + Gesichtserkennung ----------
+let landmarker = null;
+let stream = null;
+let running = false;
+
+async function listCameras() {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const sel = $("camera"), current = sel.value;
+    sel.innerHTML = '<option value="">Standard</option>';
+    devices.filter(d => d.kind === "videoinput").forEach((d, i) => {
+      const o = document.createElement("option");
+      o.value = d.deviceId; o.textContent = d.label || `Kamera ${i + 1}`;
+      sel.appendChild(o);
+    });
+    sel.value = [...sel.options].some(o => o.value === current) ? current : "";
+  } catch {}
+}
+
+async function startCamera() {
+  const status = $("status");
+  try {
+    if (!landmarker) {
+      status.textContent = "Lade Gesichtserkennung …";
+      const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+      const opts = (delegate) => ({
+        baseOptions: { modelAssetPath: MODEL_URL, delegate },
+        runningMode: "VIDEO", numFaces: 1,
+        outputFaceBlendshapes: true, outputFacialTransformationMatrixes: false,
+      });
+      try { landmarker = await FaceLandmarker.createFromOptions(fileset, opts("GPU")); }
+      catch { landmarker = await FaceLandmarker.createFromOptions(fileset, opts("CPU")); }
+    }
+    status.textContent = "Starte Kamera …";
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    const camId = $("camera").value;
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: camId ? { exact: camId } : undefined, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+    await listCameras();
+    $("start").textContent = "Kamera neu starten";
+    status.textContent = "Läuft ✔";
+    running = true;
+  } catch (err) {
+    console.error(err);
+    status.textContent = "Fehler: " + (err && err.message ? err.message : err);
+  }
+}
+$("start").onclick = startCamera;
+$("camera").addEventListener("change", () => { if (running) startCamera(); });
+listCameras();
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+let lastVideoTime = -1;
+
+function track() {
+  if (!running || !landmarker || video.readyState < 2) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, performance.now());
+  const lm = res.faceLandmarks && res.faceLandmarks[0];
+  if (!lm) { faceVisible = false; return; }
+  faceVisible = true; lastFaceTime = performance.now();
+
+  const mirror = $("mirror").checked;
+  const mx = (x) => mirror ? 1 - x : x;
+  // Bildseitenverhältnis berücksichtigen, damit Winkel stimmen
+  const ar = video.videoWidth / video.videoHeight || 16 / 9;
+  const P = (i) => ({ x: lm[i].x * ar, y: lm[i].y });
+
+  const leftCheek = P(234), rightCheek = P(454);
+  const eyeL = P(33), eyeR = P(263), nose = P(1), chin = P(152), forehead = P(10);
+  const faceW = dist(leftCheek, rightCheek);
+  const mid = { x: (leftCheek.x + rightCheek.x) / 2, y: (leftCheek.y + rightCheek.y) / 2 };
+
+  target.x = mx((lm[234].x + lm[454].x) / 2);
+  target.y = (lm[10].y + lm[152].y) / 2;
+  target.scale = Math.min(2.2, Math.max(0.5, faceW / 0.45));
+  let roll = Math.atan2(eyeR.y - eyeL.y, eyeR.x - eyeL.x);
+  target.roll = mirror ? -roll : roll;
+  let yaw = (nose.x - mid.x) / faceW * 2.2;            // ca. -1 … 1
+  target.yaw = Math.max(-1, Math.min(1, mirror ? -yaw : yaw));
+  const faceH = dist(forehead, chin);
+  target.pitch = Math.max(-1, Math.min(1, ((nose.y - forehead.y) / faceH - 0.55) * 5));
+
+  const bs = {};
+  const cats = res.faceBlendshapes && res.faceBlendshapes[0] ? res.faceBlendshapes[0].categories : [];
+  for (const c of cats) bs[c.categoryName] = c.score;
+  const g = (k) => bs[k] || 0;
+  const remap = (v, lo, hi) => Math.max(0, Math.min(1, (v - lo) / (hi - lo)));
+  // MediaPipe-Links/Rechts ist aus Sicht der Person; gespiegelt passt es zum Bild
+  const bL = remap(g("eyeBlinkLeft"), 0.25, 0.6), bR = remap(g("eyeBlinkRight"), 0.25, 0.6);
+  target.blinkL = mirror ? bR : bL;
+  target.blinkR = mirror ? bL : bR;
+  target.mouth = remap(g("jawOpen"), 0.04, 0.55);
+  target.smile = remap((g("mouthSmileLeft") + g("mouthSmileRight")) / 2, 0.1, 0.7)
+               - remap((g("mouthFrownLeft") + g("mouthFrownRight")) / 2, 0.1, 0.6);
+  target.brow = remap(g("browInnerUp"), 0.1, 0.7) - remap((g("browDownLeft") + g("browDownRight")) / 2, 0.1, 0.6);
+  const lookOut = (g("eyeLookOutRight") + g("eyeLookInLeft")) / 2 - (g("eyeLookOutLeft") + g("eyeLookInRight")) / 2;
+  target.lookX = Math.max(-1, Math.min(1, (mirror ? -lookOut : lookOut) * 1.6 + target.yaw * 0.5));
+  target.lookY = Math.max(-1, Math.min(1, ((g("eyeLookDownLeft") + g("eyeLookDownRight")) - (g("eyeLookUpLeft") + g("eyeLookUpRight"))) / 2 * 1.6));
+}
+
+function updatePose(t) {
+  // Kein Gesicht? Dann langsam in die Mitte zurück und leicht "atmen"
+  if (!faceVisible && performance.now() - lastFaceTime > 600) {
+    Object.assign(target, neutral, { x: 0.5, y: 0.45 + Math.sin(t / 900) * 0.008 });
+    target.blinkL = target.blinkR = (t % 4000) < 140 ? 1 : 0; // ab und zu blinzeln
+  }
+  const s = parseFloat($("smooth").value);
+  for (const k in pose) {
+    // Blinzeln & Mund sollen schnell bleiben, Kopfbewegung glatter
+    const fast = k.startsWith("blink") || k === "mouth";
+    const a = fast ? Math.min(s, 0.35) : s;
+    pose[k] = pose[k] * a + target[k] * (1 - a);
+  }
+}
+
+// ---------- Zeichnen ----------
+function background() {
+  const mode = $("bgmode").value;
+  ctx.clearRect(0, 0, W, H);
+  if (mode === "transparent") { document.body.style.background = "transparent"; return; }
+  document.body.style.background = "";
+  if (mode === "camera" && running && video.readyState >= 2) {
+    // Kamerabild "cover" zeichnen
+    const vr = video.videoWidth / video.videoHeight, cr = W / H;
+    let sw = video.videoWidth, sh = video.videoHeight, sx = 0, sy = 0;
+    if (vr > cr) { sw = sh * cr; sx = (video.videoWidth - sw) / 2; } else { sh = sw / cr; sy = (video.videoHeight - sh) / 2; }
+    ctx.save();
+    if ($("mirror").checked) { ctx.translate(W, 0); ctx.scale(-1, 1); }
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
+    ctx.restore();
+    return;
+  }
+  ctx.fillStyle = $("bgcolor").value;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function shade(hex, amt) {
+  const n = parseInt(hex.slice(1), 16);
+  const c = [n >> 16, (n >> 8) & 255, n & 255].map(v => Math.max(0, Math.min(255, Math.round(v + amt * 255))));
+  return "#" + c.map(v => v.toString(16).padStart(2, "0")).join("");
+}
+
+const OUT = 9; // Linienstärke
+
+function strokeFill(fill) {
+  ctx.fillStyle = fill; ctx.fill();
+  ctx.lineWidth = OUT; ctx.strokeStyle = "#0b0b0b"; ctx.lineJoin = "round"; ctx.lineCap = "round"; ctx.stroke();
+}
+
+// Hals/Körper: verbindet unten-Mitte mit dem Kopf (Kopf darf frei wackeln)
+function drawNeck(hx, hy, R, color, width) {
+  const bx = W / 2 + (hx - W / 2) * 0.35, by = H + 40;
+  const w = width * R;
+  ctx.beginPath();
+  ctx.moveTo(bx - w * 1.15, by);
+  ctx.quadraticCurveTo(bx - w, (by + hy) / 2 + 40, hx - w * 0.7, hy + R * 0.6);
+  ctx.lineTo(hx + w * 0.7, hy + R * 0.6);
+  ctx.quadraticCurveTo(bx + w, (by + hy) / 2 + 40, bx + w * 1.15, by);
+  ctx.closePath();
+  strokeFill(color);
+}
+
+// Augen + Mund im lokalen Koordinatensystem des Kopfes (Mitte = 0,0)
+function drawFace(R, p, style) {
+  const ex = R * 0.36, ey = -R * 0.08 + p.pitch * R * 0.08;
+  const shiftX = p.yaw * R * 0.28, shiftY = p.pitch * R * 0.12;
+  const look = { x: p.lookX * R * 0.04, y: p.lookY * R * 0.03 };
+  const eyeR = style.eyeSize * R;
+
+  for (const [side, blink] of [[-1, p.blinkL], [1, p.blinkR]]) {
+    const x = side * ex + shiftX, y = ey + shiftY;
+    const open = Math.max(0.08, 1 - blink);
+    ctx.save();
+    ctx.translate(x, y);
+    if (style.eyeWhite) {
+      ctx.beginPath(); ctx.ellipse(0, 0, eyeR * 1.7, eyeR * 1.9 * open, 0, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff"; ctx.fill(); ctx.lineWidth = 5; ctx.strokeStyle = "#0b0b0b"; ctx.stroke();
+    }
+    if (open < 0.25) {
+      ctx.beginPath(); ctx.moveTo(-eyeR * 1.2, 0); ctx.quadraticCurveTo(0, eyeR * 0.7, eyeR * 1.2, 0);
+      ctx.lineWidth = 6; ctx.strokeStyle = style.eyeColor; ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.ellipse(look.x, look.y, eyeR, eyeR * open, 0, 0, Math.PI * 2);
+      ctx.fillStyle = style.eyeColor; ctx.fill();
+    }
+    ctx.restore();
+
+    if (style.brows) {
+      const by = y - eyeR * 2.4 - p.brow * R * 0.07;
+      const tilt = -p.brow * 0.25 * side;
+      ctx.save(); ctx.translate(x, by); ctx.rotate(tilt);
+      ctx.beginPath(); ctx.moveTo(-eyeR * 1.4, 0); ctx.lineTo(eyeR * 1.4, 0);
+      ctx.lineWidth = 6; ctx.strokeStyle = style.eyeColor; ctx.stroke(); ctx.restore();
+    }
+  }
+
+  // Mund
+  const mx = shiftX * 1.1, my = R * 0.42 + shiftY * 1.2;
+  const mw = R * style.mouthW * (1 + p.smile * 0.15);
+  const open = p.mouth;
+  ctx.save(); ctx.translate(mx, my);
+  if (open > 0.12) {
+    ctx.beginPath();
+    ctx.ellipse(0, 0, mw * (0.7 - open * 0.15), R * 0.05 + open * R * 0.22, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#2a0d12"; ctx.fill(); ctx.lineWidth = 5; ctx.strokeStyle = "#0b0b0b"; ctx.stroke();
+    // Zunge
+    ctx.save(); ctx.clip();
+    ctx.beginPath(); ctx.ellipse(0, R * 0.05 + open * R * 0.18, mw * 0.4, R * 0.08, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#e0566b"; ctx.fill(); ctx.restore();
+  } else if (style.mouthLine) {
+    ctx.beginPath();
+    ctx.moveTo(-mw * 0.6, -p.smile * R * 0.04);
+    ctx.quadraticCurveTo(0, p.smile * R * 0.16, mw * 0.6, -p.smile * R * 0.04);
+    ctx.lineWidth = 6; ctx.strokeStyle = style.eyeColor; ctx.stroke();
+  }
+  ctx.restore();
+}
+
+const characters = {
+  blob(p, R, color) {
+    // unregelmäßiger, gekritzelter Kopf
+    ctx.beginPath();
+    const n = 40;
+    for (let i = 0; i <= n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const wob = 1 + Math.sin(a * 3 + 1.3) * 0.035 + Math.sin(a * 5) * 0.02;
+      const x = Math.cos(a) * R * 1.12 * wob, y = Math.sin(a) * R * 0.95 * wob;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+    ctx.closePath(); strokeFill(color);
+    // Antenne / Haarsträhne
+    ctx.beginPath(); ctx.moveTo(-R * 0.1 + p.yaw * R * 0.2, -R * 0.93);
+    ctx.quadraticCurveTo(-R * 0.25, -R * 1.2, -R * 0.05, -R * 1.25);
+    ctx.lineWidth = OUT; ctx.strokeStyle = "#0b0b0b"; ctx.stroke();
+    drawFace(R, p, { eyeSize: 0.07, eyeColor: "#0b0b0b", eyeWhite: false, brows: false, mouthW: 0.35, mouthLine: false });
+  },
+  smiley(p, R, color) {
+    ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2); strokeFill(color);
+    ctx.beginPath(); ctx.arc(-R * 0.3, -R * 0.35, R * 0.35, Math.PI * 1.1, Math.PI * 1.5);
+    ctx.lineWidth = R * 0.08; ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.stroke();
+    drawFace(R, p, { eyeSize: 0.1, eyeColor: "#1b1200", eyeWhite: false, brows: true, mouthW: 0.7, mouthLine: true });
+  },
+  cat(p, R, color) {
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(s * R * 0.85, -R * 0.35); ctx.lineTo(s * R * 0.7, -R * 1.25); ctx.lineTo(s * R * 0.15, -R * 0.85);
+      ctx.closePath(); strokeFill(color);
+      ctx.beginPath();
+      ctx.moveTo(s * R * 0.72, -R * 0.55); ctx.lineTo(s * R * 0.66, -R * 1.02); ctx.lineTo(s * R * 0.35, -R * 0.8);
+      ctx.closePath(); ctx.fillStyle = "#f2a5b6"; ctx.fill();
+    }
+    ctx.beginPath(); ctx.ellipse(0, 0, R * 1.05, R * 0.92, 0, 0, Math.PI * 2); strokeFill(color);
+    // Nase + Schnurrhaare
+    const sx = p.yaw * R * 0.3, sy = p.pitch * R * 0.12;
+    ctx.beginPath(); ctx.moveTo(sx - R * 0.07, R * 0.2 + sy); ctx.lineTo(sx + R * 0.07, R * 0.2 + sy); ctx.lineTo(sx, R * 0.28 + sy);
+    ctx.closePath(); ctx.fillStyle = "#e8768e"; ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = "#0b0b0b";
+    for (const s of [-1, 1]) for (const d of [-0.06, 0.04]) {
+      ctx.beginPath(); ctx.moveTo(sx + s * R * 0.25, R * 0.3 + sy + d * R);
+      ctx.lineTo(sx + s * R * 0.85, R * 0.25 + sy + d * R * 2.5); ctx.stroke();
+    }
+    drawFace(R, p, { eyeSize: 0.1, eyeColor: "#0b0b0b", eyeWhite: true, brows: false, mouthW: 0.35, mouthLine: true });
+  },
+  ghost(p, R, color) {
+    ctx.beginPath();
+    ctx.moveTo(-R, 0); ctx.arc(0, 0, R, Math.PI, 0);
+    ctx.lineTo(R, R * 1.3);
+    const waves = 4;
+    for (let i = 0; i < waves; i++) {
+      const x0 = R - (i * 2 * R) / waves, x1 = x0 - (2 * R) / waves;
+      const wav = Math.sin(performance.now() / 250 + i) * R * 0.06;
+      ctx.quadraticCurveTo((x0 + x1) / 2, R * 1.55 + wav, x1, R * 1.3);
+    }
+    ctx.closePath(); strokeFill(color);
+    drawFace(R, p, { eyeSize: 0.13, eyeColor: "#0b0b0b", eyeWhite: false, brows: false, mouthW: 0.4, mouthLine: false });
+  },
+  robot(p, R, color) {
+    ctx.beginPath(); ctx.moveTo(0, -R * 0.95); ctx.lineTo(0, -R * 1.3);
+    ctx.lineWidth = OUT; ctx.strokeStyle = "#0b0b0b"; ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, -R * 1.35, R * 0.1, 0, Math.PI * 2);
+    strokeFill(p.mouth > 0.12 ? "#ff4d4d" : "#ffd23f");
+    ctx.beginPath(); ctx.roundRect(-R * 1.1, -R * 0.95, R * 2.2, R * 1.9, R * 0.3); strokeFill(color);
+    ctx.beginPath(); ctx.roundRect(-R * 0.85, -R * 0.65, R * 1.7, R * 1.3, R * 0.18);
+    ctx.fillStyle = "#121a22"; ctx.fill();
+    drawFace(R * 0.85, p, { eyeSize: 0.13, eyeColor: "#4dffe1", eyeWhite: false, brows: false, mouthW: 0.6, mouthLine: true });
+  },
+};
+
+const neckWidth = { blob: 0.33, smiley: 0, cat: 0.4, ghost: 0, robot: 0.25 };
+
+function render(t) {
+  track();
+  updatePose(t);
+  background();
+
+  const char = $("character").value;
+  const color = $("color").value;
+  const R = 170 * pose.scale * parseFloat($("size").value);
+  const hx = W / 2 + (pose.x - 0.5) * W * 1.1;
+  const hy = H * 0.5 + (pose.y - 0.5) * H * 0.9;
+
+  if (neckWidth[char]) drawNeck(hx, hy, R, char === "robot" ? shade(color, -0.12) : color, neckWidth[char]);
+
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.rotate(pose.roll);
+  // leichte "3D"-Stauchung beim Kopfdrehen
+  ctx.scale(1 - Math.abs(pose.yaw) * 0.08, 1 - Math.abs(pose.pitch) * 0.05);
+  (characters[char] || characters.blob)(pose, R, color);
+  ctx.restore();
+
+  if (running && !faceVisible && performance.now() - lastFaceTime > 1500 && !document.body.classList.contains("obs")) {
+    ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(0, H - 44, W, 44);
+    ctx.fillStyle = "#fff"; ctx.font = "20px system-ui"; ctx.textAlign = "center";
+    ctx.fillText("Kein Gesicht erkannt – schau in die Kamera 🙂", W / 2, H - 15);
+  }
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+
+// Im OBS-Modus (Browser-Quelle) direkt loslegen
+if (new URLSearchParams(location.search).has("obs")) startCamera();
+</script>
+</body>
+</html>
